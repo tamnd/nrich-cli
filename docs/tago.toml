@@ -1,0 +1,10 @@
+title       = "nrich"
+baseURL     = "https://nrich-cli.tamnd.com/"
+description = "Search NRICH math problems (nrich.maths.org)"
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/nrich-cli"
