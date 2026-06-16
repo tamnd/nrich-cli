@@ -1,3 +1,10 @@
+// Package nrich: kit Domain registration for nrich.maths.org.
+//
+// Import this package blank in a multi-domain host to enable the nrich:// driver:
+//
+//	import _ "github.com/tamnd/nrich-cli/nrich"
+//
+// The Domain also backs the standalone nrich binary (see cli.NewApp).
 package nrich
 
 import (
@@ -9,27 +16,12 @@ import (
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes nrich as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
-//
-//	import _ "github.com/tamnd/nrich-cli/nrich"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// nrich:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone nrich binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the nrich driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the NRICH driver. It carries no state.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, hostnames, and identity for the kit framework.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "nrich",
@@ -37,44 +29,68 @@ func (Domain) Info() kit.DomainInfo {
 		Identity: kit.Identity{
 			Binary: "nrich",
 			Short:  "Search NRICH math problems (nrich.maths.org)",
-			Long: `Search NRICH math problems (nrich.maths.org)
+			Long: `nrich turns nrich.maths.org into a fast, scriptable command line.
 
-nrich reads public nrich data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
+Search thousands of free K-12 mathematics problems from the University of
+Cambridge, fetch full problem statements, browse by topic tag, or list the
+latest publications - all without an account or API key.
+
+Quick start:
+  nrich search algebra                   search for algebra problems
+  nrich search geometry --age 11-14      filter by age band
+  nrich problem agile-algebra            fetch one problem in detail
+  nrich latest -n 20 -o jsonl            20 newest problems as JSONL
+  nrich browse properties-numbers        browse a topic tag`,
 			Site: Host,
 			Repo: "https://github.com/tamnd/nrich-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and all five NRICH operations onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `nrich page` and
-	// `ant get nrich://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "search",
+		Group:   "discover",
+		Summary: "Search for problems by keyword",
+		Args:    []kit.Arg{{Name: "query", Help: "keyword to search for"}},
+	}, searchProblems)
 
-	// List op: members of a page, the home of `nrich links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// nrich://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{
+		Name:     "problem",
+		Group:    "fetch",
+		Single:   true,
+		Resolver: true,
+		URIType:  "problem",
+		Summary:  "Fetch a single problem by ID or slug",
+		Args:     []kit.Arg{{Name: "id", Help: "node ID, slug, or URL"}},
+	}, getProblem)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "latest",
+		Group:   "discover",
+		Summary: "List recently published problems",
+	}, latestProblems)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "tags",
+		Group:   "discover",
+		Summary: "List available topic tags",
+	}, listTags)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "browse",
+		Group:   "discover",
+		Summary: "Browse problems under a topic tag",
+		Args:    []kit.Arg{{Name: "tag", Help: "tag slug, e.g. algebra or properties-numbers"}},
+	}, browseTag)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds a Client from the resolved kit Config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
-	if cfg.UserAgent != "" {
-		c.UserAgent = cfg.UserAgent
-	}
+	c := DefaultConfig()
 	if cfg.Rate > 0 {
 		c.Rate = cfg.Rate
 	}
@@ -82,92 +98,155 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 		c.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.Timeout = cfg.Timeout
 	}
-	return c, nil
+	if cfg.UserAgent != "" {
+		c.UserAgent = cfg.UserAgent
+	}
+	return NewClientConfig(c), nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// --- input structs ---
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type searchInput struct {
+	Query      string  `kit:"arg" help:"keyword to search for"`
+	Age        string  `kit:"flag" help:"age band: 5-7, 7-11, 11-14, 14-16, 16+"`
+	Difficulty int     `kit:"flag" help:"difficulty 1-3 (stars)"`
+	Limit      int     `kit:"flag,inherit" help:"max results" default:"20"`
+	Client     *Client `kit:"inject"`
+}
+
+type problemInput struct {
+	ID     string  `kit:"arg" help:"node ID, slug, or URL"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type latestInput struct {
+	Limit  int     `kit:"flag,inherit" help:"max results" default:"20"`
+	Client *Client `kit:"inject"`
+}
+
+type tagsInput struct {
+	Client *Client `kit:"inject"`
+}
+
+type browseInput struct {
+	Tag    string  `kit:"arg" help:"tag slug, e.g. algebra or properties-numbers"`
+	Limit  int     `kit:"flag,inherit" help:"max results" default:"20"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func searchProblems(ctx context.Context, in searchInput, emit func(SearchResult) error) error {
+	results, err := in.Client.SearchProblems(ctx, in.Query, in.Age, in.Difficulty, in.Limit)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
-	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for _, r := range results {
+		if err := emit(r); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full nrich.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized nrich reference: %q", input)
+func getProblem(ctx context.Context, in problemInput, emit func(*Problem) error) error {
+	p, err := in.Client.GetProblem(ctx, in.ID)
+	if err != nil {
+		return mapErr(err)
 	}
-	return "page", id, nil
+	return emit(p)
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
+func latestProblems(ctx context.Context, in latestInput, emit func(SearchResult) error) error {
+	results, err := in.Client.LatestProblems(ctx, in.Limit)
+	if err != nil {
+		return err
+	}
+	for _, r := range results {
+		if err := emit(r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func listTags(ctx context.Context, in tagsInput, emit func(Tag) error) error {
+	tags, err := in.Client.ListTags(ctx)
+	if err != nil {
+		return err
+	}
+	for _, t := range tags {
+		if err := emit(t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func browseTag(ctx context.Context, in browseInput, emit func(SearchResult) error) error {
+	results, err := in.Client.BrowseTag(ctx, in.Tag, in.Limit)
+	if err != nil {
+		return mapErr(err)
+	}
+	for _, r := range results {
+		if err := emit(r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// --- Resolver ---
+
+// Classify turns any accepted input into the canonical (uriType, id).
+func (Domain) Classify(input string) (uriType, id string, err error) {
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "", "", errs.Usage("nrich: empty input")
+	}
+	// Full URL
+	if u, err2 := url.Parse(input); err2 == nil && (u.Scheme == "http" || u.Scheme == "https") {
+		slug := extractSlug(input)
+		if slug == "" {
+			return "", "", errs.Usage("nrich: cannot parse URL: %q", input)
+		}
+		return "problem", slug, nil
+	}
+	// Numeric node ID
+	if isNumeric(input) {
+		return "problem", input, nil
+	}
+	// Slug
+	slug := strings.TrimPrefix(input, "problems/")
+	slug = strings.Trim(slug, "/")
+	if slug != "" {
+		return "problem", slug, nil
+	}
+	return "", "", errs.Usage("nrich: unrecognized reference: %q", input)
+}
+
+// Locate returns the canonical NRICH URL for a (uriType, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	switch uriType {
+	case "problem":
+		if isNumeric(id) {
+			return BaseURL + "/node/" + id, nil
+		}
+		return BaseURL + "/problems/" + id, nil
+	default:
 		return "", errs.Usage("nrich has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
 }
 
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+// mapErr translates library errors into kit error kinds with appropriate exit codes.
 func mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if err == ErrNotFound {
+		return errs.NotFound("%s", err.Error())
+	}
 	return err
 }
